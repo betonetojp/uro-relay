@@ -1,0 +1,22 @@
+{
+  "name": "uro-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "RELAY", "class_name": "Relay" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Relay"] }
+  ],
+  "vars": {
+    // 書き込みを許可する pubkey（hex、カンマ区切り）。自分の npub を hex に変換して入れる。
+    "ALLOWED_PUBKEYS": ""
+    // 保持ポリシー（任意）: "RETENTION_DAYS": "365", "MAX_EVENTS": "100000", "PRUNE_KINDS": "7,9735,6", "MAX_BYTES": "4000000000"
+  }
+  // カスタムドメインを使う場合は routes を追加する（ドメインを Cloudflare で管理している必要がある）。
+  // 使わない場合は *.workers.dev の無料サブドメインで動く。
+  // "routes": [{ "pattern": "r.example.com", "custom_domain": true }]
+}

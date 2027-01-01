@@ -1,0 +1,18 @@
+{
+  "name": "uro-relay",
+  "version": "0.4.3",
+  "description": "Personal Nostr relay on Cloudflare Workers + Durable Object (free tier)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "verify": "node test/verify.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "nostr-tools": "^2.27.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  },
+  "type": "module"
+}
