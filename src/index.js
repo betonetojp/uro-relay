@@ -368,7 +368,7 @@ const NIP11 = {
   pubkey: '',
   supported_nips: [1, 9, 11, 33, 50],
   software: 'uro-relay',
-  version: '0.4.3',
+  version: '0.4.4',
   limitation: {
     max_message_length: 131072,
     max_subscriptions: 20,
@@ -404,6 +404,7 @@ tr:last-child td{border-bottom:none}
 @media (max-width:640px){.grid{grid-template-columns:1fr}}
 table{width:100%}
 td:last-child{text-align:right}
+a{color:var(--accent)}
 </style></head>
 <body>
 <h1>uro-relay</h1>
@@ -424,6 +425,7 @@ WebSocket: このページと同じホスト</p>
 <section><h2>書込拒否（許可外・上位20）</h2><table id="rej"></table></section>
 </div>
 <h2>最新イベント（10件）</h2><div id="latest"></div>
+<p class="sub">uro-relay（オープンソース）: <a href="https://github.com/betonetojp/uro-relay">github.com/betonetojp/uro-relay</a></p>
 <script>
 const NAMES = ${JSON.stringify(NAMES)};
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
