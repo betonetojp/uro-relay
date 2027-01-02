@@ -189,6 +189,43 @@ try {
   const limited = await c.collectUntilEose('s7');
   check('limitが効く', limited.length === 1);
 
+  // authorsが多いフィルタでもEOSEが返る（DO SQLiteのバインド上限100対策）
+  const dummyPk = (i) => i.toString(16).padStart(64, '0');
+  const manyAuthors = [allowedPk, ...Array.from({ length: 129 }, (_, i) => dummyPk(i + 1))];
+  c.send(['REQ', 's8', { kinds: [1], authors: manyAuthors, limit: 100 }]);
+  const manyGot = await c.collectUntilEose('s8');
+  check('authors130人でもEOSE+イベント', manyGot.some((e) => e.id === ev2.id),
+    `${manyGot.length}件`);
+  c.send(['REQ', 's9', { ids: [ev2.id, ...Array.from({ length: 59 }, (_, i) => dummyPk(i + 1))] }]);
+  const idsGot = await c.collectUntilEose('s9');
+  check('ids60件でもEOSE+イベント', idsGot.length === 1 && idsGot[0].id === ev2.id);
+  // 前方一致（短いauthors）も従来通り
+  c.send(['REQ', 's10', { kinds: [1], authors: [allowedPk.slice(0, 8)] }]);
+  const prefixGot = await c.collectUntilEose('s10');
+  check('authors前方一致が効く', prefixGot.some((e) => e.id === ev2.id));
+  // authors + #p 両方多い組み合わせ
+  c.send(['REQ', 's11', {
+    kinds: [9735], authors: [getPublicKey(outsiderSk), ...manyAuthors],
+    '#p': [allowedPk, ...Array.from({ length: 99 }, (_, i) => dummyPk(i + 1))],
+  }]);
+  const comboGot = await c.collectUntilEose('s11');
+  check('authors+#p両方多くてもEOSE', comboGot.some((e) => e.id === evZap.id),
+    `${comboGot.length}件`);
+  // ホーム相当: authors130 × 5フィルタ（attachment上限16KB超え）でもEOSE+ライブ配信
+  c.send(['REQ', 'home', ...Array.from({ length: 5 },
+    () => ({ kinds: [1], authors: manyAuthors, limit: 100 }))]);
+  const homeGot = await c.collectUntilEose('home');
+  check('authors130×5フィルタでもEOSE', homeGot.some((e) => e.id === ev2.id),
+    `${homeGot.length}件`);
+  const evLive2 = finalizeEvent({
+    kind: 1, created_at: now(), tags: [], content: 'home live',
+  }, allowedSk);
+  a.send(['EVENT', evLive2]);
+  const homeLive = await c.waitFor(
+    (m) => m[0] === 'EVENT' && m[1] === 'home' && m[2].id === evLive2.id);
+  check('大きい購読へのライブ配信', !!homeLive);
+  await a.waitFor((m) => m[0] === 'OK' && m[1] === evLive2.id);
+
   a.ws.close(); b.ws.close(); c.ws.close();
 } catch (e) {
   check('検証スクリプト完走', false, String(e && e.message || e));

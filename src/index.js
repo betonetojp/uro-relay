@@ -51,6 +51,12 @@ export class Relay {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS rejected (
       pubkey TEXT NOT NULL, kind INTEGER NOT NULL, n INTEGER NOT NULL DEFAULT 0,
       last_at INTEGER NOT NULL, PRIMARY KEY (pubkey, kind))`);
+    // 購読フィルタはattachment（上限16KB）に収まらないことがある
+    // （authors130人×複数フィルタ等）ためSQLiteに置く。attachmentには接続IDだけ。
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS subs (
+      ws_id TEXT NOT NULL, sub_id TEXT NOT NULL, filters TEXT NOT NULL,
+      PRIMARY KEY (ws_id, sub_id))`);
+    this.subsCache = new Map();
     const cols = [...this.sql.exec(`PRAGMA table_info(events)`)].map((r) => r.name);
     if (!cols.includes('content')) {
       this.sql.exec(`ALTER TABLE events ADD COLUMN content TEXT NOT NULL DEFAULT ''`);
@@ -111,7 +117,8 @@ export class Relay {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ subs: {} });
+    server.serializeAttachment({ id: crypto.randomUUID() });
+    this.cleanupStaleSubs();
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -119,12 +126,46 @@ export class Relay {
     try { ws.send(JSON.stringify(arr)); } catch { /* closed */ }
   }
 
+  wsId(ws) {
+    return (ws.deserializeAttachment() || {}).id || null;
+  }
+
   subsOf(ws) {
-    return (ws.deserializeAttachment() || {}).subs || {};
+    const id = this.wsId(ws);
+    if (!id) return (ws.deserializeAttachment() || {}).subs || {}; // 旧接続
+    if (!this.subsCache.has(id)) {
+      const subs = {};
+      for (const r of this.sql.exec(
+        'SELECT sub_id, filters FROM subs WHERE ws_id = ?', id)) {
+        try { subs[r.sub_id] = JSON.parse(r.filters); } catch { /* skip */ }
+      }
+      this.subsCache.set(id, subs);
+    }
+    return this.subsCache.get(id);
   }
 
   setSubs(ws, subs) {
-    ws.serializeAttachment({ subs });
+    const id = this.wsId(ws);
+    if (!id) { // 旧接続: attachmentに収まらなければ諦める（EOSEは返す）
+      try { ws.serializeAttachment({ subs }); } catch { /* too large */ }
+      return;
+    }
+    this.sql.exec('DELETE FROM subs WHERE ws_id = ?', id);
+    for (const [subId, filters] of Object.entries(subs)) {
+      this.sql.exec('INSERT INTO subs (ws_id, sub_id, filters) VALUES (?, ?, ?)',
+        id, subId, JSON.stringify(filters));
+    }
+    this.subsCache.set(id, subs);
+  }
+
+  cleanupStaleSubs() {
+    const live = new Set(this.ctx.getWebSockets().map((ws) => this.wsId(ws)).filter(Boolean));
+    for (const r of this.sql.exec('SELECT DISTINCT ws_id FROM subs')) {
+      if (!live.has(r.ws_id)) {
+        this.sql.exec('DELETE FROM subs WHERE ws_id = ?', r.ws_id);
+        this.subsCache.delete(r.ws_id);
+      }
+    }
   }
 
   broadcast(ev) {
@@ -284,13 +325,69 @@ export class Relay {
     return ok(true);
   }
 
+  // DO SQLite のバインド変数上限は100。authors等が多いフィルタは
+  // リストを分割して複数クエリに分け、マージする（上限超過だと例外で
+  // EOSEが返らずクライアントが待ち続けるため）。
+  estimateParams(f) {
+    let n = 1; // LIMIT
+    const prefixCount = (vals) => vals.reduce(
+      (a, v) => a + (String(v).length >= 64 ? 1 : 2), 0);
+    if (Array.isArray(f.ids)) n += prefixCount(f.ids);
+    if (Array.isArray(f.authors)) n += prefixCount(f.authors);
+    if (Array.isArray(f.kinds)) n += f.kinds.length;
+    if (typeof f.since === 'number') n += 1;
+    if (typeof f.until === 'number') n += 1;
+    n += searchTerms(f).length;
+    for (const [key, vals] of Object.entries(f)) {
+      if (key.startsWith('#') && Array.isArray(vals) && vals.length) n += 1 + vals.length;
+    }
+    return n;
+  }
+
   queryFilter(f) {
+    if (this.estimateParams(f) > 90) {
+      // 最も長いリストを半分に割って再帰（各次元とも和集合で等価）
+      const lists = [];
+      for (const key of ['authors', 'ids', 'kinds']) {
+        if (Array.isArray(f[key]) && f[key].length >= 2) lists.push(key);
+      }
+      for (const [key, vals] of Object.entries(f)) {
+        if (key.startsWith('#') && Array.isArray(vals) && vals.length >= 2) lists.push(key);
+      }
+      lists.sort((a, b) => f[b].length - f[a].length);
+      if (lists.length) {
+        const key = lists[0];
+        const mid = Math.ceil(f[key].length / 2);
+        const merged = new Map();
+        for (const part of [f[key].slice(0, mid), f[key].slice(mid)]) {
+          for (const ev of this.queryFilter({ ...f, [key]: part })) {
+            if (!merged.has(ev.id)) merged.set(ev.id, ev);
+          }
+        }
+        const limit = Math.min(
+          typeof f.limit === 'number' && f.limit >= 0 ? f.limit : DEFAULT_LIMIT, MAX_LIMIT);
+        return [...merged.values()]
+          .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1))
+          .slice(0, limit);
+      }
+    }
+    return this.queryFilterOnce(f);
+  }
+
+  queryFilterOnce(f) {
     const where = [];
     const params = [];
     const prefixCond = (col, vals) => {
-      const parts = vals.map(() => `substr(${col}, 1, ?) = ?`);
+      const uniq = [...new Set(vals.map(String))];
+      const full = uniq.filter((s) => s.length >= 64);
+      const prefixes = uniq.filter((s) => s.length < 64);
+      const parts = [];
+      if (full.length) {
+        parts.push(`${col} IN (${full.map(() => '?').join(',')})`);
+        params.push(...full);
+      }
+      for (const s of prefixes) { parts.push(`substr(${col}, 1, ?) = ?`); params.push(s.length, s); }
       where.push(`(${parts.join(' OR ')})`);
-      for (const v of vals) { const s = String(v); params.push(s.length, s); }
     };
     if (Array.isArray(f.ids) && f.ids.length) prefixCond('id', f.ids);
     if (Array.isArray(f.authors) && f.authors.length) prefixCond('pubkey', f.authors);
@@ -324,8 +421,13 @@ export class Relay {
     const seen = new Set();
     const events = [];
     for (const f of filters) {
-      for (const ev of this.queryFilter(f || {})) {
-        if (!seen.has(ev.id)) { seen.add(ev.id); events.push(ev); }
+      try {
+        for (const ev of this.queryFilter(f || {})) {
+          if (!seen.has(ev.id)) { seen.add(ev.id); events.push(ev); }
+        }
+      } catch (e) {
+        // クエリ失敗でもEOSEは必ず返す（クライアントを待ち続けさせない）
+        this.send(ws, ['NOTICE', `error: ${e && e.message || e}`]);
       }
     }
     events.sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1));
@@ -360,8 +462,14 @@ export class Relay {
     return this.send(ws, ['NOTICE', `unsupported: ${type}`]);
   }
 
-  async webSocketClose() {}
-  async webSocketError() {}
+  async webSocketClose(ws) {
+    const id = this.wsId(ws);
+    if (id) {
+      this.sql.exec('DELETE FROM subs WHERE ws_id = ?', id);
+      this.subsCache.delete(id);
+    }
+  }
+  async webSocketError(ws) { return this.webSocketClose(ws); }
 }
 
 const NIP11 = {
@@ -370,7 +478,7 @@ const NIP11 = {
   pubkey: '',
   supported_nips: [1, 9, 11, 33, 50],
   software: 'uro-relay',
-  version: '0.4.5',
+  version: '0.4.6',
   limitation: {
     max_message_length: 131072,
     max_subscriptions: 20,
@@ -429,7 +537,7 @@ WebSocket: このページと同じホスト</p>
 <section><h2>書込拒否（許可外・上位20）</h2><table id="rej"></table></section>
 </div>
 <h2>最新イベント（10件）</h2><div id="latest"></div>
-<p class="sub">uro-relay v0.4.5（オープンソース）: <a href="https://github.com/betonetojp/uro-relay" target="_blank" rel="noopener">github.com/betonetojp/uro-relay</a> · <span id="asof"></span></p>
+<p class="sub">uro-relay v0.4.6（オープンソース）: <a href="https://github.com/betonetojp/uro-relay" target="_blank" rel="noopener">github.com/betonetojp/uro-relay</a> · <span id="asof"></span></p>
 <script>
 const NAMES = ${JSON.stringify(NAMES)};
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

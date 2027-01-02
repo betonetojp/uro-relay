@@ -1,6 +1,6 @@
 {
   "name": "uro-relay",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Personal Nostr relay on Cloudflare Workers + Durable Object (free tier)",
   "scripts": {
     "dev": "wrangler dev",
