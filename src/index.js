@@ -70,6 +70,8 @@ export class Relay {
     const total = [...this.sql.exec('SELECT COUNT(*) AS n FROM events')][0].n;
     const byKind = [...this.sql.exec(
       'SELECT kind, COUNT(*) AS n FROM events GROUP BY kind ORDER BY n DESC LIMIT 20')];
+    const authors = [...this.sql.exec(
+      'SELECT COUNT(DISTINCT pubkey) AS n FROM events')][0].n;
     const byAuthor = [...this.sql.exec(
       'SELECT pubkey, COUNT(*) AS n, MAX(created_at) AS last FROM events GROUP BY pubkey ORDER BY n DESC LIMIT 20')];
     const latest = [...this.sql.exec(
@@ -92,12 +94,12 @@ export class Relay {
     };
     const countries = [...this.sql.exec(
       'SELECT country, n, last_at FROM countries ORDER BY n DESC LIMIT 20')];
-    return { total, byKind, byAuthor, latest, connections, rejected, rejectedTotal, countries, bytes, policy };
+    return { total, authors, byKind, byAuthor, latest, connections, rejected, rejectedTotal, countries, bytes, policy };
   }
 
   async fetch(request) {
     if (new URL(request.url).pathname === '/stats') {
-      return Response.json(this.stats(), { headers: { 'Access-Control-Allow-Origin': '*' } });
+      return Response.json(this.stats(), { headers: { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' } });
     }
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response('websocket only', { status: 426 });
@@ -368,7 +370,7 @@ const NIP11 = {
   pubkey: '',
   supported_nips: [1, 9, 11, 33, 50],
   software: 'uro-relay',
-  version: '0.4.4',
+  version: '0.4.5',
   limitation: {
     max_message_length: 131072,
     max_subscriptions: 20,
@@ -392,18 +394,20 @@ h1{margin:.2rem 0;font-size:1.4rem}
 h2{font-size:1rem;margin:1.4rem 0 .4rem;padding-bottom:.25rem;border-bottom:2px solid var(--accent);display:inline-block}
 .sub{color:var(--muted);margin-top:0;font-size:.92rem}
 code{background:var(--panel);border:1px solid var(--border);border-radius:.4rem;padding:.05rem .4rem}
-.cards{display:flex;gap:.6rem;flex-wrap:wrap;margin:1rem 0}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:.8rem;padding:.55rem .9rem;min-width:6.5rem;color:var(--muted);font-size:.85rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(6.5rem,1fr));gap:.6rem;margin:1rem 0}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:.8rem;padding:.55rem .9rem;color:var(--muted);font-size:.85rem}
 .card b{font-size:1.45rem;display:block;color:var(--text);line-height:1.25}
 table{border-collapse:collapse;margin:.2rem 0 .6rem;background:var(--panel);border:1px solid var(--border);border-radius:.8rem;overflow:hidden}
 td,th{border-bottom:1px solid var(--border);padding:.3rem .9rem;text-align:left}
 tr:last-child td{border-bottom:none}
 .latest{background:var(--panel);border:1px solid var(--border);border-left:3px solid var(--accent);border-radius:.5rem;padding:.45rem .8rem;margin:.45rem 0;word-break:break-word}
+.latest .body{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .meta{color:var(--muted);font-size:.82em}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:0 1.6rem;align-items:start}
 @media (max-width:640px){.grid{grid-template-columns:1fr}}
 table{width:100%}
 td:last-child{text-align:right}
+td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 a{color:var(--accent)}
 </style></head>
 <body>
@@ -425,19 +429,27 @@ WebSocket: このページと同じホスト</p>
 <section><h2>書込拒否（許可外・上位20）</h2><table id="rej"></table></section>
 </div>
 <h2>最新イベント（10件）</h2><div id="latest"></div>
-<p class="sub">uro-relay（オープンソース）: <a href="https://github.com/betonetojp/uro-relay">github.com/betonetojp/uro-relay</a></p>
+<p class="sub">uro-relay v0.4.5（オープンソース）: <a href="https://github.com/betonetojp/uro-relay" target="_blank" rel="noopener">github.com/betonetojp/uro-relay</a> · <span id="asof"></span></p>
 <script>
 const NAMES = ${JSON.stringify(NAMES)};
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const name = (pk) => NAMES[pk] || pk.slice(0, 8) + '…';
+const num = (n) => Number(n || 0).toLocaleString('ja-JP');
+const KIND_NAMES = {0:'プロフィール',1:'テキストノート',3:'フォローリスト',5:'削除',6:'リポスト',7:'リアクション',42:'チャンネル投稿',9735:'Zapレシート',10002:'リレーリスト',30023:'長文記事',30078:'アプリデータ'};
+const kindLabel = (k) => 'kind:' + k + (KIND_NAMES[k] ? '（' + KIND_NAMES[k] + '）' : '');
+const region = (() => { try { return new Intl.DisplayNames(['ja'], {type:'region'}); } catch { return null; } })();
+const countryName = (c) => { try { return (region && region.of(c)) || c; } catch { return c; } };
+const shortDate = (sec) => { const d = new Date(sec * 1000);
+  return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); };
 fetch('/stats').then((r) => r.json()).then((d) => {
-  document.getElementById('total').textContent = d.total;
-  document.getElementById('conn').textContent = d.connections;
-  document.getElementById('authors').textContent = d.byAuthor.length;
-  document.getElementById('rejected').textContent = d.rejectedTotal;
+  document.getElementById('total').textContent = num(d.total);
+  document.getElementById('conn').textContent = num(d.connections);
+  document.getElementById('authors').textContent = num(d.authors ?? d.byAuthor.length);
+  document.getElementById('rejected').textContent = num(d.rejectedTotal);
   const fmt = (n) => n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' :
     n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n >= 1e3 ? (n / 1e3).toFixed(1) + ' KB' : n + ' B';
   document.getElementById('bytes').textContent = fmt(d.bytes || 0);
+  document.getElementById('asof').textContent = new Date().toLocaleTimeString('ja-JP', {hour:'2-digit', minute:'2-digit'}) + '時点';
   const pol = d.policy || {};
   const parts = [];
   if (pol.retentionDays) parts.push(pol.retentionDays + '日保持');
@@ -447,20 +459,19 @@ fetch('/stats').then((r) => r.json()).then((d) => {
   document.getElementById('policy').textContent =
     '保持ポリシー: ' + (parts.length ? parts.join(' / ') : '無制限');
   document.getElementById('countries').innerHTML = (d.countries || []).map((c) =>
-    '<tr><td>' + esc(c.country) + '</td><td>' + c.n + '回</td></tr>').join('') ||
+    '<tr><td>' + esc(countryName(c.country)) + '</td><td class="num">' + num(c.n) + '回</td></tr>').join('') ||
     '<tr><td>まだありません</td></tr>';
   document.getElementById('rej').innerHTML = (d.rejected || []).map((r) =>
-    '<tr><td>' + esc(name(r.pubkey)) + '</td><td>kind:' + r.kind + '</td><td>' + r.n + '回</td><td>' +
-    new Date(r.last_at * 1000).toLocaleString('ja-JP') + '</td></tr>').join('') ||
+    '<tr><td>' + esc(name(r.pubkey)) + '</td><td>' + esc(kindLabel(r.kind)) + '</td><td class="num">' + num(r.n) + '回</td><td class="num">' +
+    shortDate(r.last_at) + '</td></tr>').join('') ||
     '<tr><td>まだありません</td></tr>';
   document.getElementById('kinds').innerHTML =
-    d.byKind.map((r) => '<tr><td>kind:' + r.kind + '</td><td>' + r.n + '</td></tr>').join('');
+    d.byKind.map((r) => '<tr><td>' + esc(kindLabel(r.kind)) + '</td><td class="num">' + num(r.n) + '</td></tr>').join('');
   document.getElementById('who').innerHTML =
-    d.byAuthor.map((r) => '<tr><td>' + esc(name(r.pubkey)) + '</td><td>' + r.n + '</td></tr>').join('');
+    d.byAuthor.map((r) => '<tr><td>' + esc(name(r.pubkey)) + '</td><td class="num">' + num(r.n) + '</td></tr>').join('');
   document.getElementById('latest').innerHTML = d.latest.map((ev) =>
-    '<div class="latest"><div>' + esc(ev.content) + '</div>' +
-    '<div class="meta">' + esc(name(ev.pubkey)) + ' · kind:' + ev.kind + ' · ' +
-    new Date(ev.created_at * 1000).toLocaleString('ja-JP') + '</div></div>').join('');
+    '<div class="latest"><div class="body">' + esc(ev.content) + '</div>' +
+    '<div class="meta">' + esc(name(ev.pubkey)) + ' · ' + esc(kindLabel(ev.kind)) + ' · ' + shortDate(ev.created_at) + '</div></div>').join('');
 }).catch(() => { document.getElementById('total').textContent = '取得失敗'; });
 </script>
 </body></html>`;
@@ -485,7 +496,7 @@ export default {
     }
     if (url.pathname === '/') {
       return new Response(TOP_HTML, {
-        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
       });
     }
     return new Response('not found', { status: 404 });
